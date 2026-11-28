@@ -1,0 +1,10 @@
+# The package is mounted at runtime: send almost no build context.
+*
+# Exception: the sources of the GraspNet CUDA extensions, compiled in the image.
+!GraspNet-PointNet2-Pytorch-General-Upgrade/pointnet2
+!GraspNet-PointNet2-Pytorch-General-Upgrade/knn
+# ...without binaries built on the host.
+GraspNet-PointNet2-Pytorch-General-Upgrade/*/build
+GraspNet-PointNet2-Pytorch-General-Upgrade/*/dist
+GraspNet-PointNet2-Pytorch-General-Upgrade/*/*.egg-info
+**/__pycache__

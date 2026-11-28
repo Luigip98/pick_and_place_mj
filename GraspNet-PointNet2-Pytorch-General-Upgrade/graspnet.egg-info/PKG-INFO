@@ -1,0 +1,11 @@
+Metadata-Version: 2.4
+Name: graspnet
+Version: 1.0.0
+License-File: LICENSE
+Requires-Dist: torch
+Requires-Dist: numpy
+Requires-Dist: open3d
+Requires-Dist: scipy
+Requires-Dist: Pillow
+Dynamic: license-file
+Dynamic: requires-dist
