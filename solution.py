@@ -40,7 +40,6 @@ PREGRASP_DISTANCE = 0.08     # m downstream for moving grasps from above; otherw
 PREGRASP_FROM_ABOVE_COS = np.cos(np.deg2rad(30))   # within 30 deg of world down
 INTERCEPT_HORIZON = 8.0      # s: longest wait at the pre-grasp waypoint for a moving object to come in reach
 INTERCEPT_STEP = 0.5         # s between the waits tried, earliest closure first
-PICK_REACH = 0.60            # m from the base axis: interception points farther out are skipped without IK
 INSPECTION_AZIMUTHS = np.deg2rad([-90 ,-60, -30, 0, 30, 60, 90])   # right to left
 VIEW_TARGET_RADII = (0.38, 0.65)   # m from the base axis: at each azimuth the wrist looks near, then far
 VIEW_HEIGHT = 0.36           # m above the table: wrist camera position while inspecting (0.40 cannot look as near)
@@ -549,16 +548,13 @@ def head_motion_objects(objects, container):
 
 
 def perception(sim, table_z=None, container=None, cameras=("head",), frames=3, container_memory=None,
-               container_confirmation=None, views=None):
+               container_confirmation=None):
     """PERCEPTION: fit geometry, and retain head-only detections for motion estimation.
 
     Accepted container geometry is kept; its occupancy is measured again at every call.
-    `views` (camera -> world points), captured beforehand, lets a worker thread run this on a
-    frozen copy of the simulation (see compute_while_running).
     """
     observed_at = sim.time
-    if views is None:
-        views = {camera: camera_points(sim, camera, frames) for camera in cameras}
+    views = {camera: camera_points(sim, camera, frames) for camera in cameras}
     points = np.concatenate(list(views.values()))
     if table_z is None:
         table_z = estimate_table_height(points)
@@ -606,55 +602,6 @@ def merge_inspection_objects(previous, observed):
 
 
 # ------------------------------------------------------------------ kinematics
-
-# ------------------------------------------------------------------ computing while the simulation runs
-# The world does not wait for the robot to think: perception, GraspNet and IK run in a worker
-# thread while the main thread keeps stepping the simulation in real time (the arm holds its
-# commanded pose, the belt keeps moving). Rendering stays on the main thread, which owns the
-# OpenGL context: depth is captured first, and the worker gets a frozen copy of the state.
-
-def frozen(sim, at=None):
-    """A copy of the simulation state for a worker thread: shared model, copied data, fixed clock."""
-    data = mujoco.MjData(sim.model)
-    data.qpos[:], data.qvel[:] = sim.data.qpos, sim.data.qvel
-    mujoco.mj_forward(sim.model, data)
-    return SimpleNamespace(model=sim.model, data=data, time=sim.time if at is None else at,
-                           time_limit=getattr(sim, "time_limit", None))
-
-
-def compute_while_running(sim, work, on_step=None):
-    """Run work() in a worker thread while the simulation keeps stepping at real-time pace with
-    the controls unchanged. Returns work()'s result, or raises its exception."""
-    result = {}
-
-    def worker():
-        try:
-            result["value"] = work()
-        except BaseException as error:   # handed to the main thread
-            result["error"] = error
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    wall_start, sim_start = time.perf_counter(), sim.time
-    while thread.is_alive():
-        if sim.time - sim_start < time.perf_counter() - wall_start:
-            sim.step()   # may raise OutOfTime: the daemon worker is then abandoned
-            if on_step is not None:
-                on_step()
-        else:
-            thread.join(timeout=0.001)
-    if "error" in result:
-        raise result["error"]
-    return result["value"]
-
-
-def hold_until(sim, t, on_step=None):
-    """Keep the controls and step until simulated time t."""
-    while sim.time < t:
-        sim.step()
-        if on_step is not None:
-            on_step()
-
 
 def inspect_kinematics(sim, q=None, data=None):
     """Forward kinematics and the world Jacobian evaluated at the virtual TCP."""
@@ -893,13 +840,7 @@ def print_objectness(camera, objects, seeds_world, objectness):
               f"object {number} at {np.round(item['center'], 3)}: {stats}")
 
 
-def capture_grasp_views(sim, cameras=("head",), frames=3):
-    """Depth for GraspNet, rendered on the main thread: camera -> (world points, optical pose, time)."""
-    return {camera: (np.concatenate([depth_points(sim, camera) for _ in range(frames)]),
-                     *camera_pose(sim, f"{camera}_depth"), sim.time) for camera in cameras}
-
-
-def predict_grasps(sim, table_z, objects, container, cameras=("head",), frames=3, supports=(), captured=None):
+def predict_grasps(sim, table_z, objects, container, cameras=("head",), frames=3, supports=()):
     """GRASP GENERATION: GraspNet on each camera's depth cloud around the perceived objects.
 
     The container is masked out of the network's input, so it proposes no grasp on the
@@ -915,10 +856,9 @@ def predict_grasps(sim, table_z, objects, container, cameras=("head",), frames=3
     net, pred_decode, torch, device = load_graspnet()
     centers = np.array([item["center"] for item in objects])
     grasps = []
-    if captured is None:
-        captured = capture_grasp_views(sim, cameras, frames)
     for camera in cameras:
-        points, camera_rotation, camera_position, observed_at = captured[camera]   # observed_at: depth time
+        observed_at = sim.time   # inference takes wall time, but only sim.step() advances this clock
+        points = np.concatenate([depth_points(sim, camera) for _ in range(frames)])
         distance, _ = cKDTree(centers).query(points[:, :2])
         points = points[(distance < GRASPNET_CROP) & (points[:, 2] > table_z - 0.01)]
         in_container = container_mask(container, points)
@@ -926,7 +866,7 @@ def predict_grasps(sim, table_z, objects, container, cameras=("head",), frames=3
         masked = in_container | on_belt
         if np.count_nonzero(~masked) < 500:
             continue
-        rotation, position = camera_rotation, camera_position   # where the camera was at capture
+        rotation, position = camera_pose(sim, f"{camera}_depth")
         # Give the network the cloud in the frame it was trained on; the grasps come back
         # to world axes through the same rotation.
         rotation = rotation @ GRASPNET_CAMERA_ROLL
@@ -1108,7 +1048,7 @@ def plan_pick(sim, target, grasps, table_z, container, obstacle_top, velocity_xy
         return plan_pick_at_pose(sim, target, grasps, table_z, container, obstacle_top)
 
     failures = dict.fromkeys(PickIKError.STAGES, 0)
-    ik_rejections = timing_rejections = reach_rejections = 0
+    ik_rejections = timing_rejections = 0
     last_error = None
     for wait in np.arange(0.0, INTERCEPT_HORIZON, INTERCEPT_STEP):
         for grasp in grasps:
@@ -1121,9 +1061,6 @@ def plan_pick(sim, target, grasps, table_z, container, obstacle_top, velocity_xy
                 contact_at = sim.time + delay
                 shifted_grasp = {**grasp, "center": predict_xy(grasp["center"], velocity, grasp_time, contact_at)}
                 shifted_target = {**target, "center": predict_xy(target["center"], velocity, target_time, contact_at)}
-                if np.linalg.norm(shifted_grasp["center"][:2]) > PICK_REACH:
-                    reach_rejections += 1   # out of reach at this closure time: no IK spent on it
-                    break
                 try:
                     plan = plan_pick_at_pose(sim, shifted_target, [shifted_grasp], table_z, container,
                                              obstacle_top, velocity_xy=velocity)
@@ -1150,8 +1087,7 @@ def plan_pick(sim, target, grasps, table_z, container, obstacle_top, velocity_xy
     raise RuntimeError(f"No reachable, time-consistent moving grasp ({len(grasps)} candidates, "
                        f"waits up to {INTERCEPT_HORIZON:.0f} s). "
                        f"IK failures (orientation attempts): {counts}; "
-                       f"rejected candidates: IK={ik_rejections}, timing={timing_rejections}, "
-                       f"out of reach={reach_rejections}.{detail}")
+                       f"rejected candidates: IK={ik_rejections}, timing={timing_rejections}.{detail}")
 
 
 def pregrasp_waypoint(T_grasp, velocity_xy=None):
@@ -1272,55 +1208,6 @@ def execute_release(sim, above, place, on_step=None):
     move_to(sim, above, on_step, min_duration=0.5)
 
 
-def moved_xy(position, velocity_xy, from_time, to_time):
-    """A position moved with the belt from one time to another (either direction); unchanged without times."""
-    moved = np.asarray(position, float).copy()
-    if from_time is not None and to_time is not None:
-        moved[:2] += np.asarray(velocity_xy, float) * (to_time - from_time)
-    return moved
-
-
-def grasps_at(grasps, velocity_xy, at):
-    """The grasps moved with the belt to time `at` (their depth may be older or newer), stamped `at`,
-    so that they can be compared with an object perceived at that time and predicted from it."""
-    if at is None or not np.any(np.asarray(velocity_xy, float)):
-        return grasps
-    return [{**grasp, "center": moved_xy(grasp["center"], velocity_xy, grasp.get("observed_at"), at),
-             "observed_at": at if grasp.get("observed_at") is not None else None} for grasp in grasps]
-
-
-_planning_latency = 2.0   # s, simulated: expected duration of plan_pick, learned from the last ones
-
-
-def plan_pick_while_running(sim, target, scene, obstacle_top, on_step=None):
-    """plan_pick in a worker thread while the belt keeps moving.
-
-    The plan is made for the moment planning is expected to end (the arm holds still until then).
-    If planning ends early, the arm holds until that moment; if it ends late, the lateness is taken
-    from the plan's wait at the pre-grasp, so the closure stays at the planned time.
-    """
-    global _planning_latency
-    moving = np.linalg.norm(scene.velocity_xy) >= MOTION_NOISE_SPEED
-    start_at = sim.time + (_planning_latency if moving else 0.0)
-    began = sim.time
-    plan = compute_while_running(sim, lambda: plan_pick(
-        frozen(sim, at=start_at), target, target["grasps"], scene.table_z, scene.container, obstacle_top,
-        velocity_xy=scene.velocity_xy), on_step)
-    _planning_latency = 0.5 * _planning_latency + 0.5 * max(0.2, sim.time - began)
-    if not moving:
-        return plan
-    late = sim.time - start_at
-    if late <= 0:
-        hold_until(sim, start_at, on_step)
-    elif late <= plan.get("wait", 0.0):
-        plan["wait"] -= late
-    else:
-        absorbed = plan.get("wait", 0.0)
-        plan["wait"] = 0.0
-        print(f"Planning: {late:.2f} s later than expected, {late - absorbed:.2f} s not absorbed by the wait")
-    return plan
-
-
 def control(sim, scene, target, obstacle_top, on_step=None, state=None):
     """CONTROL: pick the target with its GraspNet grasps (found in PERCEPTION), carry it over the
     container's center, look into the container from there (head and wrist depth, the held
@@ -1328,7 +1215,8 @@ def control(sim, scene, target, obstacle_top, on_step=None, state=None):
     Returns whether the object was released in the container."""
     kind = "candidates below the thresholds (best score first)" if target.get("relaxed") else "top-down candidates"
     print(f"GraspNet: {len(target['grasps'])} {kind} on the target")
-    plan = plan_pick_while_running(sim, target, scene, obstacle_top, on_step)
+    plan = plan_pick(sim, target, target["grasps"], scene.table_z, scene.container, obstacle_top,
+                     velocity_xy=scene.velocity_xy)
     if "motion_shift" in plan:
         print(f"Interception: vx/vy {np.round(plan['velocity_xy'], 4)} m/s, "
               f"closure in {plan['contact_at'] - sim.time:.2f} s "
@@ -1355,28 +1243,19 @@ def control(sim, scene, target, obstacle_top, on_step=None, state=None):
     points = np.concatenate([camera_points(sim, "head"), camera_points(sim, "wrist")])
     # The held object's center is over the container's center (plan_pick puts it there), not under the TCP.
     held = (container["center_world"][:2], np.linalg.norm(target["size"]) / 2 + 0.02, tcp[2] - plan["hang"] - 0.02)
-    snapshot = frozen(sim)
-
-    def plan_place():
-        occupied = container_map(container, points, tcp, held)
-        spots = release_spots(plan, container, occupied)
-        try:
-            return occupied, spots, plan_release(snapshot, plan, spots), None
-        except RuntimeError as error:
-            return occupied, spots, None, error
-
-    occupied, spots, release, release_error = compute_while_running(sim, plan_place, on_step)
+    occupied = container_map(container, points, tcp, held)
+    spots = release_spots(plan, container, occupied)
     if state is not None:
         # Drawn until the next pick: occupied squares, and the area the object may cover once released.
         c, s = np.cos(container["yaw"]), np.sin(container["yaw"])
         state["occupied"] = container["center_world"][:2] + occupied @ np.array([[c, -s], [s, c]]).T
         state["landing"] = landing_area(container, spots)
         state["release"] = None
-    if release is not None:
-        above, place, spot = release
-    else:
+    try:
+        above, place, spot = plan_release(sim, plan, spots)
+    except RuntimeError as error:
         # Holding the object over the container: let it go there rather than keep it.
-        print(f"Control: {release_error} Releasing over the container's center.")
+        print(f"Control: {error} Releasing over the container's center.")
         command_gripper(sim, gripper_opening(sim) + 0.02, duration=0.3, hold=0.2, on_step=on_step)
         return True
     free_cells = sum(candidate["free"] and candidate["cell"] for candidate in spots)
@@ -1465,20 +1344,16 @@ def inspect_area(sim, view_index, table_z, hint=None, on_step=None, container=No
     target_xy = targets[view_index % len(targets)]
     azimuth = np.arctan2(target_xy[1], target_xy[0])
     position = np.array([*(VIEW_CAMERA_RADIUS * np.array([np.cos(azimuth), np.sin(azimuth)])), table_z + VIEW_HEIGHT])
-    snapshot = frozen(sim)
-
-    def solve_view():
-        cam_to_tcp = np.linalg.inv(wrist_camera_mount(snapshot))
-        seeds = [inspect_kinematics(snapshot)["q"], np.array([azimuth, 1.0, -1.0, 0.0, 0.8, 0.0])]
-        for roll in VIEW_ROLLS:
-            try:
-                return solve_ik_seeded(snapshot, look_at(position, np.array([*target_xy, table_z]), roll) @ cam_to_tcp,
-                                       seeds)
-            except RuntimeError:
-                continue
+    cam_to_tcp = np.linalg.inv(wrist_camera_mount(sim))
+    seeds = [inspect_kinematics(sim)["q"], np.array([azimuth, 1.0, -1.0, 0.0, 0.8, 0.0])]
+    for roll in VIEW_ROLLS:
+        try:
+            goal = solve_ik_seeded(sim, look_at(position, np.array([*target_xy, table_z]), roll) @ cam_to_tcp, seeds)
+            break
+        except RuntimeError:
+            continue
+    else:
         raise RuntimeError(f"No reachable inspection view toward {np.round(target_xy, 3)}.")
-
-    goal = compute_while_running(sim, solve_view, on_step)
     move_to(sim, goal, on_step, settle=0.2, min_duration=1.0)   # consecutive views are close
 
 
@@ -1531,7 +1406,9 @@ class PickPlaceFSM:
     def perceive_scene(self) -> TaskState:
         """Fuse stationary views, update grasps, then decide whether to pick or inspect."""
         cameras = ("head", "wrist") if self.inspections else ("head",)
-        seen = self._perceive(self.scene.table_z, self.scene.container, cameras)
+        seen = perception(self.sim, self.scene.table_z, self.scene.container, cameras,
+                          container_memory=self.container_memory,
+                          container_confirmation=self.container_confirmation)
         seen = self._observe_motion(seen, cameras)
         if seen.container is not None:
             self.container_memory.clear()   # accepted geometry is not fitted again
@@ -1562,14 +1439,6 @@ class PickPlaceFSM:
             return TaskState.FAILED
         return TaskState.INSPECTION
 
-    def _perceive(self, table_z, container, cameras, frames=3):
-        """perception: depth rendered now, geometry fitted in a worker while the simulation runs."""
-        views = {camera: camera_points(self.sim, camera, frames) for camera in cameras}
-        snapshot = frozen(self.sim)
-        return compute_while_running(self.sim, lambda: perception(
-            snapshot, table_z, container, cameras, frames, container_memory=self.container_memory,
-            container_confirmation=self.container_confirmation, views=views), self.on_step)
-
     def _observe_motion(self, seen, cameras):
         """Estimate vx/vy from head depth; take a short baseline before the first prediction."""
         if seen.container is None:
@@ -1585,19 +1454,21 @@ class PickPlaceFSM:
                     self.sim.step()
                     if self.on_step is not None:
                         self.on_step()
-                points, observed_at = camera_points(self.sim, "head"), self.sim.time
-                footprint = seen.container if seen.container is not None else seen.container_hint
-                objects = compute_while_running(self.sim, lambda: perceive_objects(
-                    points, seen.table_z, footprint, observed_at), self.on_step)
-                self.motion.update(head_motion_objects(objects, seen.container), observed_at)
+                points = camera_points(self.sim, "head")
+                objects = perceive_objects(points, seen.table_z,
+                                           seen.container if seen.container is not None else seen.container_hint,
+                                           self.sim.time)
+                self.motion.update(head_motion_objects(objects, seen.container), self.sim.time)
                 sampled = True
                 if self.motion.ready:
                     break
         if sampled:
             # Sampling advanced physics: refresh the object poses before running GraspNet.
-            seen = self._perceive(seen.table_z, seen.container, cameras)
+            seen = perception(self.sim, seen.table_z, seen.container, cameras,
+                              container_memory=self.container_memory,
+                              container_confirmation=self.container_confirmation)
             if seen.container is not None:
-                self.motion.update(head_motion_objects(seen.head_objects, seen.container), seen.observed_at)
+                self.motion.update(head_motion_objects(seen.head_objects, seen.container), self.sim.time)
         seen.velocity_xy = self.motion.velocity_xy.copy()
         self.state.update(velocity_xy=seen.velocity_xy.copy(), velocity_ready=self.motion.ready)
         if self.motion.ready:
@@ -1652,23 +1523,13 @@ class PickPlaceFSM:
         new_grasps = []
         if predicted:
             cameras = (() if self.head_predicted else ("head",)) + (("wrist",) if self.inspections else ())
-            captured = capture_grasp_views(self.sim, cameras)   # depth rendered now; GraspNet in a worker
-            snapshot = frozen(self.sim)
-            # The objects were perceived earlier, while the belt kept moving: crop GraspNet's cloud
-            # around where they are at this capture.
-            objects_now = [{**item, "center": moved_xy(item["center"], scene.velocity_xy,
-                                                       item.get("observed_at"), snapshot.time)}
-                           for item in scene.objects]
-            new_grasps = compute_while_running(self.sim, lambda: predict_grasps(
-                snapshot, scene.table_z, objects_now, scene.container, cameras, supports=scene.supports,
-                captured=captured), self.on_step)
+            new_grasps = predict_grasps(
+                self.sim, scene.table_z, scene.objects, scene.container, cameras, supports=scene.supports)
             scene.grasps = scene.grasps + new_grasps
             self.head_predicted = True
         self.scene = scene   # retain the previous scene if prediction raises before completion
         for item in scene.objects:
-            # Grasps and the object compared at the same moment: the object's perception time.
-            item["grasps"] = target_grasps(item, grasps_at(scene.grasps, scene.velocity_xy, item.get("observed_at")),
-                                           scene.table_z)
+            item["grasps"] = target_grasps(item, scene.grasps, scene.table_z)
             item["from_history"] = 0
             if not item["grasps"] and not self._attempts(item):
                 item["grasps"], item["from_history"] = self._past_grasps(item, scene)
@@ -1678,8 +1539,7 @@ class PickPlaceFSM:
                           f"{len(self.grasp_history)} predictions")
             item["relaxed"] = bool(self._attempts(item)) or (not item["grasps"] and self._full_round())
             if item["relaxed"]:
-                item["grasps"] = target_grasps(item, grasps_at(scene.grasps, scene.velocity_xy, item.get("observed_at")),
-                                               scene.table_z, relaxed=True)
+                item["grasps"] = target_grasps(item, scene.grasps, scene.table_z, relaxed=True)
         if predicted:
             print_grasps(scene.objects)
             seen = [{"center": item["center"].copy(), "observed_at": item.get("observed_at")} for item in scene.objects]
